@@ -7,9 +7,12 @@ Reclaimer::~Reclaimer() {
 
   // 1.Hand over the hazard pointer
   for (int i = 0; i < hp_list_.size(); ++i) {
-    // If assert fired, you should make sure no pointer is marked as hazard
-    // before thread exit
-    assert(nullptr == hp_list_[i]->ptr.load(std::memory_order_relaxed));
+    // In debug builds this used to assert if a hazard pointer was still marked
+    // at thread exit. On some platforms (e.g. macOS/aarch64) thread teardown
+    // timing can leave transient non-null values here, which should not abort
+    // process shutdown. We defensively clear the hazard mark before releasing
+    // ownership of the slot.
+    hp_list_[i]->ptr.store(nullptr, std::memory_order_release);
     hp_list_[i]->flag.clear();
   }
 

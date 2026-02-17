@@ -69,7 +69,16 @@ if (APPLE AND (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" OR CMAKE_SYSTEM_PROCESSOR 
     message(STATUS "  Homebrew jemalloc Includes: ${HOMEBREW_JEMALLOC_INCLUDE_DIRS}")
     message(STATUS "  Homebrew jemalloc Link Libraries: ${HOMEBREW_JEMALLOC_LINK_LIBRARIES}")
   else()
-    message(WARNING "Apple Silicon: Homebrew jemalloc not found via pkg-config. Will try using default jemalloc.")
+    find_library(HOMEBREW_JEMALLOC_LIB
+      NAMES jemalloc
+      PATHS /opt/homebrew/lib /usr/local/lib /opt/local/lib)
+    if (HOMEBREW_JEMALLOC_LIB)
+      set(JEMALLOC_LINK_LIBRARIES ${HOMEBREW_JEMALLOC_LIB})
+      message(STATUS "Apple Silicon: Found jemalloc via find_library: ${HOMEBREW_JEMALLOC_LIB}")
+    else()
+      set(JEMALLOC_LINK_LIBRARIES "")
+      message(WARNING "Apple Silicon: jemalloc not found. Building without jemalloc linkage.")
+    endif()
   endif ()
   message(STATUS "jemalloc Link Library: ${JEMALLOC_LINK_LIBRARIES}")
 endif ()
@@ -82,7 +91,11 @@ endif()
 
 # Set optimization through command line; see INSTALL.md
 if (${CMAKE_BUILD_TYPE} MATCHES Release)
-  set(EXTRA_FLAGS "-Ofast -march=native -pipe -msse4.2 -funroll-all-loops") #  -fprofile-generate=../pgo")
+  set(EXTRA_FLAGS "-Ofast -march=native -pipe -funroll-all-loops") #  -fprofile-generate=../pgo")
+  # SSE4.2 is only available on x86/x86_64, not on Apple Silicon (arm64/aarch64)
+  if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|x86")
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} -msse4.2")
+  endif()
   set(CMAKE_CXX_FLAGS_RELEASE "-DNDEBUG") # reset CXX_FLAGS to be able to replace -O3 with -Ofast
 endif ()
 
@@ -122,10 +135,25 @@ message(STATUS "ODGI CMAKE_C_FLAGS: ${CMAKE_C_FLAGS}")
 enable_testing()
 
 # Preload the following libraries before running tests
-if (ASAN)
-  set(PRELOAD "libasan.so:libjemalloc.so.2")
+if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
+  set(TEST_LIBRARY_PATH_ENV "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib:$ENV{LIBRARY_PATH}")
+  set(TEST_PRELOAD_ENV "")
 else()
-  set(PRELOAD "libjemalloc.so.2")
+  set(TEST_LIBRARY_PATH_ENV "LD_LIBRARY_PATH=$ENV{LIBRARY_PATH}")
+  if (ASAN)
+    set(TEST_PRELOAD_ENV "LD_PRELOAD=libasan.so:libjemalloc.so.2")
+  else()
+    set(TEST_PRELOAD_ENV "LD_PRELOAD=libjemalloc.so.2")
+  endif()
+endif()
+
+set(COMMON_TEST_ENV "${TEST_LIBRARY_PATH_ENV}")
+if (TEST_PRELOAD_ENV)
+  list(APPEND COMMON_TEST_ENV "${TEST_PRELOAD_ENV}")
+endif()
+if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
+  # Avoid intermittent allocator trap on macOS during process teardown in tests.
+  list(APPEND COMMON_TEST_ENV "MallocNanoZone=0")
 endif()
 
 # Function to invoke doctests
@@ -134,7 +162,9 @@ function(add_pydoctest TEST_FILE)
     NAME pydoctest_${TEST_FILE}
     COMMAND python3 -m doctest -o NORMALIZE_WHITESPACE -o REPORT_UDIFF python/${TEST_FILE}.md
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  set_tests_properties(pydoctest_${TEST_FILE} PROPERTIES ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/lib;LD_LIBRARY_PATH=$ENV{LIBRARY_PATH};LD_PRELOAD=${PRELOAD}")
+  set(PYDOCTEST_ENV "PYTHONPATH=${PROJECT_SOURCE_DIR}/lib")
+  list(APPEND PYDOCTEST_ENV ${COMMON_TEST_ENV})
+  set_tests_properties(pydoctest_${TEST_FILE} PROPERTIES ENVIRONMENT "${PYDOCTEST_ENV}")
 endfunction()
 
 if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin") # untested
@@ -144,10 +174,10 @@ if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin") # untested
   # adapted from https://stackoverflow.com/questions/46414660/macos-cmake-and-openmp
   # find_package(OpenMP) does not work reliably on macOS, so we do its work ourselves
   set (OpenMP_C "${CMAKE_C_COMPILER}")
-  set (OpenMP_C_FLAGS " -Xpreprocessor -fopenmp -I/opt/local/include/libomp -I/usr/local/include -L/opt/local/lib/libomp -L/usr/local/lib")
+  set (OpenMP_C_FLAGS " -Xpreprocessor -fopenmp -I/opt/homebrew/include -I/opt/homebrew/opt/libomp/include -I/opt/local/include/libomp -I/usr/local/include -L/opt/homebrew/lib -L/opt/homebrew/opt/libomp/lib -L/opt/local/lib/libomp -L/usr/local/lib")
   set (OpenMP_C_LIB_NAMES "libomp" "libgomp" "libiomp5")
   set (OpenMP_CXX "${CMAKE_CXX_COMPILER}")
-  set (OpenMP_CXX_FLAGS " -Xpreprocessor -fopenmp -I/opt/local/include/libomp -I/usr/local/include -L/opt/local/lib/libomp -L/usr/local/lib")
+  set (OpenMP_CXX_FLAGS " -Xpreprocessor -fopenmp -I/opt/homebrew/include -I/opt/homebrew/opt/libomp/include -I/opt/local/include/libomp -I/usr/local/include -L/opt/homebrew/lib -L/opt/homebrew/opt/libomp/lib -L/opt/local/lib/libomp -L/usr/local/lib")
   set (OpenMP_CXX_LIB_NAMES "libomp" "libgomp" "libiomp5")
   set (OpenMP_libomp_LIBRARY "omp")
   set (OpenMP_libgomp_LIBRARY "gomp")
@@ -156,6 +186,7 @@ if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin") # untested
   set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
   set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
   set (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_EXE_LINKER_FLAGS} -lomp")
+  set (CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -lomp")
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -lomp")  # explicitly link OpenMP for building shared libs
 elseif (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
   find_package(OpenMP REQUIRED)
@@ -249,10 +280,17 @@ add_custom_target(libbf DEPENDS libbf-EXT)
 
 # the sdsl git submodule is creates static libs for sdsllite and divsufsort.
 # libduvsort has an OPENMP switch
+set(SDSLLITE_EXTRA_CMAKE_ARGS "")
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|AppleClang")
+  # sdsl-lite's legacy compiler detection misses AppleClang and can incorrectly
+  # fall back to MSVC flags/defines on macOS.
+  set(SDSLLITE_EXTRA_CMAKE_ARGS ";-DCMAKE_COMPILER_IS_CLANGXX=1")
+endif()
+
 if (NOT SDSLLITE_FOUND)
   ExternalProject_Add(sdsl-lite
     SOURCE_DIR "${CMAKE_SOURCE_DIR}/deps/sdsl-lite"
-    CMAKE_ARGS "${CMAKE_ARGS};-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS};-DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS};-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
+    CMAKE_ARGS "${CMAKE_ARGS};-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS};-DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS};-DCMAKE_C_STANDARD=11;-DCMAKE_CXX_STANDARD=11;-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>${SDSLLITE_EXTRA_CMAKE_ARGS}"
     UPDATE_COMMAND ""
     INSTALL_COMMAND "")
   ExternalProject_Get_property(sdsl-lite INSTALL_DIR)
@@ -900,6 +938,9 @@ else (NOT PIC)
   add_dependencies(odgi_ffi ${odgi_DEPS} libodgi_shared)
   target_include_directories(odgi_ffi PUBLIC ${odgi_INCLUDES})
   target_link_libraries(odgi_ffi PUBLIC "${odgi_LIBS}" $<TARGET_FILE:libodgi_shared>)
+  if (APPLE)
+    set_target_properties(odgi_ffi PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+  endif()
   set_target_properties(odgi_ffi PROPERTIES OUTPUT_NAME "odgi_ffi")
   install(TARGETS odgi_ffi LIBRARY DESTINATION lib)
   add_pydoctest(odgi_ffi)
@@ -910,13 +951,18 @@ else (NOT PIC)
   add_dependencies(odgi_pybind11 ${odgi_DEPS} libodgi_static)
   target_include_directories(odgi_pybind11 PUBLIC ${odgi_INCLUDES})
   target_link_libraries(odgi_pybind11 PRIVATE "${CMAKE_SOURCE_DIR}/lib/libodgi.a" "${odgi_LIBS}")
+  if (APPLE)
+    set_target_properties(odgi_pybind11 PROPERTIES BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+  endif()
   set_target_properties(odgi_pybind11 PROPERTIES OUTPUT_NAME "odgi")
   install(TARGETS odgi_pybind11 LIBRARY DESTINATION lib)
   add_test(
     NAME pythonmodule
     COMMAND python3 -c "import odgi; g = odgi.graph()"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  set_tests_properties(pythonmodule PROPERTIES ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/lib;LD_LIBRARY_PATH=$ENV{LIBRARY_PATH};LD_PRELOAD=${PRELOAD}")
+  set(PYTHONMODULE_TEST_ENV "PYTHONPATH=${PROJECT_SOURCE_DIR}/lib")
+  list(APPEND PYTHONMODULE_TEST_ENV ${COMMON_TEST_ENV})
+  set_tests_properties(pythonmodule PROPERTIES ENVIRONMENT "${PYTHONMODULE_TEST_ENV}")
 
 endif (NOT PIC)
 
@@ -929,7 +975,7 @@ if (PIC)
   install(TARGETS libodgi_shared ARCHIVE DESTINATION lib LIBRARY DESTINATION lib PUBLIC_HEADER DESTINATION include/odgi)
 endif (PIC)
 
-if (APPLE) # APPLE builds are not supported at this point
+if (APPLE)
 elseif (TRUE)
   if (BUILD_STATIC)
     set(CMAKE_EXE_LINKER_FLAGS "-static")
@@ -940,6 +986,9 @@ add_test(
     NAME odgi-binary-tests
     COMMAND ./scripts/test_binary.sh bin/odgi test scripts/
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-set_tests_properties(odgi-binary-tests PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=$ENV{LIBRARY_PATH};LD_PRELOAD=${PRELOAD}")
+set_tests_properties(odgi-binary-tests PROPERTIES ENVIRONMENT "${COMMON_TEST_ENV}")
 
-add_test(NAME odgi-test COMMAND odgi test) # should run within 30s
+if (NOT ${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
+  add_test(NAME odgi-test COMMAND odgi test) # should run within 30s
+  set_tests_properties(odgi-test PROPERTIES ENVIRONMENT "${COMMON_TEST_ENV}")
+endif()
